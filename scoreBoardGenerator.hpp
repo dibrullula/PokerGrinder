@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
+#include <optional>
 using u64 = uint64_t;
 
 constexpr u64 NO_COMBO = ~u64(0); // no successor combination exists
@@ -227,7 +227,7 @@ public:
   // where the best hands live. 0 sinks harmlessly to the bottom.
   static constexpr u64 INVALID_SCORE = 0;
 
-  explicit ScoreBoard(std::span<const Card> board);
+  explicit ScoreBoard(std::span<const Card> board, int runCards);
 
   size_t boardSize() const noexcept { return boardSize_; }
   size_t runCount() const noexcept { return runMasks_.size(); }
@@ -278,18 +278,19 @@ private:
   std::vector<u64> scores_;
 };
 
-inline ScoreBoard::ScoreBoard(std::span<const Card> board)
+inline ScoreBoard::ScoreBoard(std::span<const Card> board, int runCards)
     : boardSize_(board.size()), boardMask_(0) {
   // Preflop (M=0) would need C(52,5) x 1326 x 8B ~ 27 GB: it has to be
   // sampled, not tabulated. Rejected up front rather than left to die on
   // allocation.
   assert(board.size() >= 3 && board.size() <= 5);
+  assert(runCards >= board.size() && runCards <= 5);
 
   for (Card c : board)
     boardMask_ |= u64(1) << c.getCode();
   assert(std::popcount(boardMask_) == static_cast<int>(board.size()));
 
-  const int turns = 5 - static_cast<int>(board.size());
+  const int turns = runCards - static_cast<int>(board.size());
   const u64 deck = fullDeckMask() & ~boardMask_;
 
   // River: exactly one runout, the empty one. moveUp returns NO_COMBO for
@@ -354,154 +355,35 @@ inline u64 ScoreBoard::scoreHero(size_t runIdx, size_t handIdx,
   return s;
 }
 
-// ─── EquityBoard ────────────────────────────────────────────────────────
-// The exact answer, precomputed. For every (runout, hand) cell it stores
-// how many hands that hand BEATS and TIES — already corrected for the ~91
-// hands sharing a card with it. Querying is two array reads: no loop, no
-// binary search, no pointer back to the ScoreBoard.
-//
-// The correction is the whole point. Counting "hands below me" over the
-// runout's ladder is easy, but the ladder holds every hand legal on the
-// board, including the 91 that hold one of my own cards. Subtracting them
-// costs 91 scattered lookups; done per query that dominates everything,
-// done once per cell at build it disappears. Measured on a flop: 0.021 ms
-// per hand instead of 0.534 ms, for the same 8.4 MB.
-//
-// Also keeps the inverse map rank -> hand, which pure scores cannot give
-// back once sorted: needed to draw an opponent by hand strength ("give me
-// something in the top 30% here") rather than by identity.
-class EquityBoard {
+
+// Two ScoreBoards at coordinated depths, built from the same flop:
+// one truncated at the turn (board+1, no river dealt), one complete
+// (board+2, full runout). Same deck, same board — just two different
+// stopping points, held side by side rather than merged into one shape.
+
+class StratScoreBoard {
 public:
-  // A completed board uses 5 cards, so every runout leaves C(47,2) live
-  // hands; remove hero's two and C(45,2) remain to actually play against.
-  static constexpr size_t ROW = 1081;
-  static constexpr size_t FIELD = 990;
-  // 1080 is the largest real count, so 0xFFFF can never be one.
-  static constexpr uint16_t DEAD = 0xFFFF;
-
-  explicit EquityBoard(const ScoreBoard &sb);
-
-  size_t runCount() const noexcept { return runCount_; }
-
-  struct Tally {
-    size_t win = 0, lose = 0, tie = 0;
-    size_t total() const noexcept { return win + lose + tie; }
-    double equity() const noexcept {
-      const size_t n = total();
-      return n ? (win + 0.5 * tie) / double(n) : 0.0;
-    }
-  };
-
-  // False when this runout consumes one of my own cards.
-  bool alive(size_t runIdx, size_t myHand) const noexcept {
-    assert(runIdx < runCount_ && myHand < HandTable::COUNT);
-    return win_[runIdx * HandTable::COUNT + myHand] != DEAD;
+  explicit StratScoreBoard(std::span<const Card> board) {
+    const size_t n = board.size();
+    if (n < 3 || n > 5)
+      throw std::invalid_argument("StratScoreBoard: board must be size 3..5");
+    if (n <= 3) flop_.emplace(board, 3);
+    if (n <= 4) turn_.emplace(board, 4);
+    river_.emplace(board, 5);
   }
+  bool hasFlop() const noexcept { return flop_.has_value(); }
+  bool hasTurn() const noexcept { return turn_.has_value(); }
 
-  // Exact counts against every hand `myHand` can legally face here.
-  // All-zero on a dead cell.
-  Tally tally(size_t runIdx, size_t myHand) const noexcept {
-    Tally t;
-    const size_t i = runIdx * HandTable::COUNT + myHand;
-    assert(runIdx < runCount_ && myHand < HandTable::COUNT);
-    const uint16_t w = win_[i];
-    if (w == DEAD)
-      return t;
-    t.win = w;
-    t.tie = tie_[i];
-    t.lose = FIELD - t.win - t.tie;
-    return t;
+  const ScoreBoard &flop() const noexcept {
+    assert(flop_.has_value());  // fires here, not as silent garbage later
+    return *flop_;
   }
-
-  // Summed over every runout this hand survives — the full exact equity.
-  Tally tallyAll(size_t myHand) const noexcept {
-    Tally acc;
-    for (size_t r = 0; r < runCount_; ++r) {
-      const Tally t = tally(r, myHand);
-      acc.win += t.win;
-      acc.lose += t.lose;
-      acc.tie += t.tie;
-    }
-    return acc;
+  const ScoreBoard &turn() const noexcept {
+    assert(turn_.has_value());
+    return *turn_;
   }
-
-  // Rank 0 = weakest hand on this runout, ROW-1 = strongest.
-  size_t handAtRank(size_t runIdx, size_t k) const noexcept {
-    assert(runIdx < runCount_ && k < ROW);
-    return byRank_[runIdx * ROW + k];
-  }
-
-  size_t bytes() const noexcept {
-    return (win_.size() + tie_.size() + byRank_.size()) * sizeof(uint16_t);
-  }
+  const ScoreBoard &river() const noexcept { return *river_; } // always present
 
 private:
-  size_t runCount_;
-  std::vector<uint16_t> win_, tie_, byRank_;
+  std::optional<ScoreBoard> flop_, turn_, river_;
 };
-
-inline EquityBoard::EquityBoard(const ScoreBoard &sb)
-    : runCount_(sb.runCount()), win_(sb.runCount() * HandTable::COUNT, DEAD),
-      tie_(sb.runCount() * HandTable::COUNT, 0),
-      byRank_(sb.runCount() * ROW, 0) {
-  std::vector<std::pair<u64, uint16_t>> row;
-  row.reserve(ROW);
-  const auto &lists = HandTable::byCard();
-
-  for (size_t r = 0; r < runCount_; ++r) {
-    row.clear();
-    for (size_t h = 0; h < HandTable::COUNT; ++h) {
-      const u64 s = sb.score(r, h);
-      if (s != ScoreBoard::INVALID_SCORE)
-        row.emplace_back(s, uint16_t(h));
-    }
-    assert(row.size() == ROW); // every runout leaves exactly C(47,2)
-    std::sort(row.begin(), row.end(),
-              [](const auto &a, const auto &b) { return a.first < b.first; });
-
-    uint16_t *r2h = byRank_.data() + r * ROW;
-    for (size_t k = 0; k < ROW; ++k)
-      r2h[k] = row[k].second;
-
-    // Dense rank over the full ladder: every hand in a tied run gets the
-    // same "strictly below" count and the size of its own run.
-    const size_t base = r * HandTable::COUNT;
-    size_t k = 0;
-    while (k < ROW) {
-      size_t j = k;
-      while (j < ROW && row[j].first == row[k].first)
-        ++j;
-      for (size_t m = k; m < j; ++m) {
-        win_[base + row[m].second] = uint16_t(k);
-        tie_[base + row[m].second] = uint16_t(j - k);
-      }
-      k = j;
-    }
-
-    // Now take out, for each hand, the hands holding one of its own cards.
-    // At most 101 candidates (51 per card, less the own hand counted
-    // twice); ~10 of those already failed the board collision and never
-    // entered the ladder. The hand itself leaves its own tie run here.
-    for (size_t m = 0; m < ROW; ++m) {
-      const size_t h = row[m].second;
-      const u64 my = row[m].first;
-      const auto myCards = HandTable::cards(h);
-      uint16_t w = win_[base + h], t = tie_[base + h];
-      for (int i = 0; i < 2; ++i)
-        for (uint16_t g : lists[denseIndex(myCards[i])]) {
-          if (i == 1 && size_t(g) == h)
-            continue; // already removed through the other card
-          const u64 s = sb.score(r, g);
-          if (s == ScoreBoard::INVALID_SCORE)
-            continue; // never entered the ladder
-          if (s < my)
-            --w;
-          else if (s == my)
-            --t;
-        }
-      win_[base + h] = w;
-      tie_[base + h] = t;
-      assert(size_t(w) + size_t(t) <= FIELD);
-    }
-  }
-}
