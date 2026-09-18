@@ -1,0 +1,25 @@
+# Build artifacts
+*.out
+*.o
+*.so
+*.a
+build/
+dist/
+*.gch
+
+# Executables (test programs)
+test_*
+testParser
+controlStats
+dump_equity
+
+# IDE and editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
